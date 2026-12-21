@@ -1,0 +1,916 @@
+{
+	"name": "PL_Banking_Full_Load",
+	"properties": {
+		"activities": [
+			{
+				"name": "Lookup_Active_Tables",
+				"type": "Lookup",
+				"dependsOn": [],
+				"policy": {
+					"timeout": "0.12:00:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"typeProperties": {
+					"source": {
+						"type": "AzureSqlSource",
+						"sqlReaderQuery": "SELECT\n    TableID,\n    SourceSchema,\n    SourceTable,\n    SinkFolder,\n    FileFormat,\n    LoadType,\n    WatermarkColumn,\n    LastWatermarkValue\nFROM banking.ControlTable\nWHERE IsActive = 1;",
+						"queryTimeout": "02:00:00",
+						"partitionOption": "None"
+					},
+					"dataset": {
+						"referenceName": "DS_SQL_Banking_Source",
+						"type": "DatasetReference",
+						"parameters": {
+							"pSchemaName": "banking",
+							"pTableName": "ControlTable"
+						}
+					},
+					"firstRowOnly": false
+				}
+			},
+			{
+				"name": "ForEach1",
+				"type": "ForEach",
+				"dependsOn": [
+					{
+						"activity": "Lookup_Active_Tables",
+						"dependencyConditions": [
+							"Succeeded"
+						]
+					}
+				],
+				"userProperties": [],
+				"typeProperties": {
+					"items": {
+						"value": "@activity('Lookup_Active_Tables').output.value",
+						"type": "Expression"
+					},
+					"isSequential": true,
+					"activities": [
+						{
+							"name": "SP_Start_Load_Audit",
+							"type": "SqlServerStoredProcedure",
+							"dependsOn": [],
+							"policy": {
+								"timeout": "0.12:00:00",
+								"retry": 0,
+								"retryIntervalInSeconds": 30,
+								"secureOutput": false,
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"storedProcedureName": "[banking].[usp_StartLoadAudit]",
+								"storedProcedureParameters": {
+									"LoadType": {
+										"value": {
+											"value": "@item().LoadType",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"PipelineRunID": {
+										"value": {
+											"value": "@pipeline().RunId",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"SinkFolder": {
+										"value": {
+											"value": "@item().SinkFolder",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"SourceSchema": {
+										"value": {
+											"value": "@item().SourceSchema",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"SourceTable": {
+										"value": {
+											"value": "@item().SourceTable",
+											"type": "Expression"
+										},
+										"type": "String"
+									}
+								}
+							},
+							"linkedServiceName": {
+								"referenceName": "LS_AzureSQL_Banking",
+								"type": "LinkedServiceReference"
+							}
+						},
+						{
+							"name": "If Condition1",
+							"type": "IfCondition",
+							"dependsOn": [
+								{
+									"activity": "SP_Start_Load_Audit",
+									"dependencyConditions": [
+										"Succeeded"
+									]
+								}
+							],
+							"userProperties": [],
+							"typeProperties": {
+								"expression": {
+									"value": "@equals(toUpper(item().LoadType), 'FULL')",
+									"type": "Expression"
+								},
+								"ifFalseActivities": [
+									{
+										"name": "Lookup_Current_Watermark",
+										"description": "Retrieve previous and current watermarks for incremental extraction.",
+										"type": "Lookup",
+										"dependsOn": [],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"source": {
+												"type": "AzureSqlSource",
+												"sqlReaderQuery": {
+													"value": "@concat(\n    'SELECT ',\n    'LastWatermarkValue AS PreviousWatermark, ',\n    'COALESCE((SELECT MAX([',\n    item().WatermarkColumn,\n    ']) FROM [',\n    item().SourceSchema,\n    '].[', item().SourceTable,\n    ']), LastWatermarkValue, ',\n    'CONVERT(datetime2(7), ''1900-01-01T00:00:00'')) AS CurrentWatermark ',\n    'FROM [banking].[ControlTable] ',\n    'WHERE SourceSchema = ''',\n    item().SourceSchema,\n    ''' AND SourceTable = ''',\n    item().SourceTable,\n    ''''\n)",
+													"type": "Expression"
+												},
+												"queryTimeout": "02:00:00",
+												"partitionOption": "None"
+											},
+											"dataset": {
+												"referenceName": "DS_SQL_Banking_Source",
+												"type": "DatasetReference",
+												"parameters": {
+													"pSchemaName": "banking",
+													"pTableName": "ControlTable"
+												}
+											},
+											"firstRowOnly": true
+										}
+									},
+									{
+										"name": "Copy_Incremental_Data",
+										"type": "Copy",
+										"dependsOn": [
+											{
+												"activity": "Lookup_Current_Watermark",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"source": {
+												"type": "AzureSqlSource",
+												"sqlReaderQuery": {
+													"value": "@concat(\n    'SELECT * FROM [',\n    item().SourceSchema,\n    '].[', item().SourceTable,\n    '] WHERE [', item().WatermarkColumn,\n    '] > DATEADD(MINUTE, -5, CONVERT(datetime2(7), ''',\n    if(\n        equals(activity('Lookup_Current_Watermark').output.firstRow.PreviousWatermark, null),\n        '1900-01-01T00:00:00',\n        string(activity('Lookup_Current_Watermark').output.firstRow.PreviousWatermark)\n    ),\n    ''')) AND [', item().WatermarkColumn,\n    '] <= CONVERT(datetime2(7), ''',\n    string(activity('Lookup_Current_Watermark').output.firstRow.CurrentWatermark),\n    ''')'\n)",
+													"type": "Expression"
+												},
+												"queryTimeout": "02:00:00",
+												"partitionOption": "None"
+											},
+											"sink": {
+												"type": "DelimitedTextSink",
+												"storeSettings": {
+													"type": "AzureBlobFSWriteSettings",
+													"copyBehavior": "PreserveHierarchy"
+												},
+												"formatSettings": {
+													"type": "DelimitedTextWriteSettings",
+													"quoteAllText": true,
+													"fileExtension": ".txt"
+												}
+											},
+											"enableStaging": false,
+											"translator": {
+												"type": "TabularTranslator",
+												"typeConversion": true,
+												"typeConversionSettings": {
+													"allowDataTruncation": true,
+													"treatBooleanAsNumber": false
+												}
+											}
+										},
+										"inputs": [
+											{
+												"referenceName": "DS_SQL_Banking_Source",
+												"type": "DatasetReference",
+												"parameters": {
+													"pSchemaName": "@item().SourceSchema",
+													"pTableName": "@item().SourceTable"
+												}
+											}
+										],
+										"outputs": [
+											{
+												"referenceName": "DS_ADLS_Banking_Landing_CSV",
+												"type": "DatasetReference",
+												"parameters": {
+													"pSinkFolder": "@concat(item().SinkFolder, '/incremental')",
+													"pFileName": "@concat(item().SourceTable, '_incremental_', pipeline().RunId, '.csv')"
+												}
+											}
+										]
+									},
+									{
+										"name": "SP_Update_Incremental_Watermark",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "Copy_Incremental_Data",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_UpdateIncrementalWatermark]",
+											"storedProcedureParameters": {
+												"NewWatermark": {
+													"value": {
+														"value": "@activity('Lookup_Current_Watermark').output.firstRow.CurrentWatermark",
+														"type": "Expression"
+													},
+													"type": "DateTime"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_End_Incremental_Audit_Success",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "SP_Update_Incremental_Watermark",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": null,
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "SUCCESS",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_End_Incremental_Audit_Lookup_Failed",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "Lookup_Current_Watermark",
+												"dependencyConditions": [
+													"Failed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": {
+														"value": "@string(activity('Lookup_Current_Watermark').error)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "FAILED",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": null,
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": null,
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_End_Incremental_Audit_Copy_Failed",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "Copy_Incremental_Data",
+												"dependencyConditions": [
+													"Failed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": {
+														"value": "@string(activity('Copy_Incremental_Data').error)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "FAILED",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_End_Incremental_Audit_Watermark_Failed",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "SP_Update_Incremental_Watermark",
+												"dependencyConditions": [
+													"Failed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": {
+														"value": "@string(activity('SP_Update_Incremental_Watermark').error)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "FAILED",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": {
+														"value": "@activity('Copy_Incremental_Data').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "Fail_Incremental_Watermark",
+										"type": "Fail",
+										"dependsOn": [
+											{
+												"activity": "SP_End_Incremental_Audit_Watermark_Failed",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"userProperties": [],
+										"typeProperties": {
+											"message": {
+												"value": "@concat(\n    'Failed to update watermark for table: ',\n    item().SourceSchema, '.', item().SourceTable,\n    '. Pipeline Run ID: ', pipeline().RunId\n)",
+												"type": "Expression"
+											},
+											"errorCode": "INCREMENTAL_WATERMARK_UPDATE_FAILED"
+										}
+									},
+									{
+										"name": "Fail_Incremental_Copy",
+										"type": "Fail",
+										"dependsOn": [
+											{
+												"activity": "SP_End_Incremental_Audit_Copy_Failed",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"userProperties": [],
+										"typeProperties": {
+											"message": {
+												"value": "@concat(     'Incremental copy failed for table: ',     item().SourceSchema, '.', item().SourceTable,     '. Pipeline Run ID: ', pipeline().RunId )",
+												"type": "Expression"
+											},
+											"errorCode": "INCREMENTAL_COPY_FAILED"
+										}
+									},
+									{
+										"name": "Fail_Incremental_Lookup",
+										"type": "Fail",
+										"dependsOn": [
+											{
+												"activity": "SP_End_Incremental_Audit_Lookup_Failed",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"userProperties": [],
+										"typeProperties": {
+											"message": {
+												"value": "@concat(     'Failed to retrieve watermark for table: ',     item().SourceSchema, '.', item().SourceTable,     '. Pipeline Run ID: ', pipeline().RunId )",
+												"type": "Expression"
+											},
+											"errorCode": "INCREMENTAL_WATERMARK_LOOKUP_FAILED"
+										}
+									}
+								],
+								"ifTrueActivities": [
+									{
+										"name": "Copy_Banking_Table",
+										"type": "Copy",
+										"dependsOn": [],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 2,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"source": {
+												"type": "AzureSqlSource",
+												"queryTimeout": "02:00:00",
+												"partitionOption": "None"
+											},
+											"sink": {
+												"type": "DelimitedTextSink",
+												"storeSettings": {
+													"type": "AzureBlobFSWriteSettings"
+												},
+												"formatSettings": {
+													"type": "DelimitedTextWriteSettings",
+													"quoteAllText": true,
+													"fileExtension": ".txt"
+												}
+											},
+											"enableStaging": false,
+											"translator": {
+												"type": "TabularTranslator",
+												"typeConversion": true,
+												"typeConversionSettings": {
+													"allowDataTruncation": true,
+													"treatBooleanAsNumber": false
+												}
+											}
+										},
+										"inputs": [
+											{
+												"referenceName": "DS_SQL_Banking_Source",
+												"type": "DatasetReference",
+												"parameters": {
+													"pSchemaName": "@item().SourceSchema",
+													"pTableName": "@item().SourceTable"
+												}
+											}
+										],
+										"outputs": [
+											{
+												"referenceName": "DS_ADLS_Banking_Landing_CSV",
+												"type": "DatasetReference",
+												"parameters": {
+													"pSinkFolder": "@item().SinkFolder",
+													"pFileName": {
+														"value": "@concat(item().SourceTable, '_', pipeline().RunId, '.csv')",
+														"type": "Expression"
+													}
+												}
+											}
+										]
+									},
+									{
+										"name": "SP_End_Load_Audit_Success",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "Copy_Banking_Table",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": null,
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "SUCCESS",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": {
+														"value": "@activity('Copy_Banking_Table').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": {
+														"value": "@activity('Copy_Banking_Table').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_End_Load_Audit_Failed",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "Copy_Banking_Table",
+												"dependencyConditions": [
+													"Failed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[banking].[usp_EndLoadAudit]",
+											"storedProcedureParameters": {
+												"ErrorMessage": {
+													"value": {
+														"value": "@string(activity('Copy_Banking_Table').error)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"LoadStatus": {
+													"value": "FAILED",
+													"type": "String"
+												},
+												"PipelineRunID": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"RowsCopied": {
+													"value": {
+														"value": "@activity('Copy_Banking_Table').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"RowsRead": {
+													"value": {
+														"value": "@activity('Copy_Banking_Table').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int64"
+												},
+												"SourceSchema": {
+													"value": {
+														"value": "@item().SourceSchema",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"SourceTable": {
+													"value": {
+														"value": "@item().SourceTable",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "LS_AzureSQL_Banking",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "Fail_Banking_Table_Load",
+										"type": "Fail",
+										"dependsOn": [
+											{
+												"activity": "SP_End_Load_Audit_Failed",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"userProperties": [],
+										"typeProperties": {
+											"message": {
+												"value": "@concat('Failed to load table: ', item().SourceSchema, '.', item().SourceTable, '. Pipeline Run ID: ', pipeline().RunId)",
+												"type": "Expression"
+											},
+											"errorCode": "BANKING_TABLE_LOAD_FAILED"
+										}
+									}
+								]
+							}
+						},
+						{
+							"name": "NB_Banking_DWH_Pipeline",
+							"type": "DatabricksNotebook",
+							"dependsOn": [
+								{
+									"activity": "If Condition1",
+									"dependencyConditions": [
+										"Succeeded"
+									]
+								}
+							],
+							"policy": {
+								"timeout": "0.12:00:00",
+								"retry": 0,
+								"retryIntervalInSeconds": 30,
+								"secureOutput": false,
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"notebookPath": "/Users/yaswanthdataengineer02@gmail.com/Banking_Project/NB_Banking_DWH_Pipeline",
+								"baseParameters": {
+									"table_name": {
+										"value": "@item().SourceTable",
+										"type": "Expression"
+									},
+									"folder_name": {
+										"value": "@item().SinkFolder",
+										"type": "Expression"
+									}
+								}
+							},
+							"linkedServiceName": {
+								"referenceName": "LS_AzureDatabricks_Banking",
+								"type": "LinkedServiceReference"
+							}
+						}
+					]
+				}
+			}
+		],
+		"annotations": [],
+		"lastPublishTime": "2026-12-21T06:37:51Z"
+	},
+	"type": "Microsoft.DataFactory/factories/pipelines"
+}

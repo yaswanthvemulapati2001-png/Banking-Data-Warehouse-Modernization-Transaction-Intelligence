@@ -1,0 +1,16 @@
+{
+	"name": "yaswanthadf",
+	"properties": {
+		"trustModeClaimForMi": {
+			"value": "Disabled",
+			"editable": true,
+			"isExplicitlySet": false
+		}
+	},
+	"location": "japaneast",
+	"identity": {
+		"type": "SystemAssigned",
+		"principalId": "96592bb8-0d66-4b8d-9b2a-5ef98f357922",
+		"tenantId": "d117d548-1ce3-41e8-a0cd-d3d674d5856b"
+	}
+}
